@@ -1,6 +1,6 @@
 require_relative "test_helper"
 
-class SuggestionProcessingTest < SuggestionTest
+class SuggestionProcessingTest < DeployagramTest
   SUGGESTION = {
     "email" => "minitest@ruby.com",
     "suggestion" => {
@@ -21,7 +21,7 @@ class SuggestionProcessingTest < SuggestionTest
     given_a_suggestion_is_on_the_topic
     when_the_application_reads_the_topic
 
-    then_the_email_is_sent_to_the_emailer
+    then_the_email_is_sent_through_the_proxy
   end
 
   private
@@ -30,12 +30,20 @@ class SuggestionProcessingTest < SuggestionTest
     SuggestionSupport.publish_suggestion(SUGGESTION)
   end
 
-  # Runs the consumer until the Emailer double has the email, then stops it.
+  # Runs the consumer until the Emailer double has the email, then stops it. Each record is recorded to the
+  # Collector once it has been handled.
   def when_the_application_reads_the_topic
+    logger = Deployagram::Minitest.environment.logger_client
     consumer = DontForget::Consumer.new(
       brokers: [SuggestionSupport.brokers],
       registry_url: SuggestionSupport.stack.schema_registry_url,
-      emailer_base_url: SuggestionSupport.emailer_base_url,
+      emailer_base_url: Deployagram::Minitest.environment.proxy.url,
+      around_message: lambda do |message, &handle|
+        # Recorded before the handler runs, so the Collector shows the read before the Emailer call.
+        Deployagram::Kafka.record_consumed(logger, consuming_app: "DontForget", topic: message.topic,
+                                           partition: message.partition, offset: message.offset)
+        handle.call
+      end,
     )
     @consumer_thread = Thread.new { consumer.run }
     @email = SuggestionSupport.double.next_email(timeout: 30)
@@ -43,7 +51,7 @@ class SuggestionProcessingTest < SuggestionTest
     @consumer_thread.join(10)
   end
 
-  def then_the_email_is_sent_to_the_emailer
+  def then_the_email_is_sent_through_the_proxy
     refute_nil @email, "No email reached the Emailer within 30 seconds"
     assert_equal EXPECTED_EMAIL, @email
   end
